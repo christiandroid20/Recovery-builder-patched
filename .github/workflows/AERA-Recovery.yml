@@ -78,7 +78,6 @@ jobs:
           sudo apt-get install -y \
             git git-lfs curl wget aria2 \
             python3 python-is-python3 \
-            openjdk-21-jdk \
             bc bison build-essential \
             flex g++-multilib gcc-multilib \
             libncurses-dev libssl-dev \
@@ -89,6 +88,12 @@ jobs:
             libelf-dev libxml2-dev \
             pngcrush schedtool \
             squashfs-tools
+
+      - name: Install JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "21"
 
       - name: Install Repo
         run: |
@@ -194,12 +199,13 @@ jobs:
       - name: Build AERA Recovery
         shell: bash
         run: |
+          # Android envsetup/lunch are not nounset-safe; use errexit + pipefail only.
+          set -eo pipefail
           cd "$WORK_DIR"
 
           export ALLOW_MISSING_DEPENDENCIES=true
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
-
           export GOMAXPROCS=2
           export GOGC=50
           export GOMEMLIMIT=4GiB
@@ -209,12 +215,11 @@ jobs:
           echo "Java version:"
           java -version
           java -version 2>&1 | grep -q 'version "21' || {
-            echo "Expected JDK 21 for Android 16 AERA build"
+            echo "::error::Expected JDK 21 for Android 16 AERA build"
             exit 1
           }
 
           source build/envsetup.sh
-
           lunch twrp_a35x-bp2a-eng
 
           TARGET_PRODUCT_VALUE="$(get_build_var TARGET_PRODUCT)"
@@ -225,40 +230,51 @@ jobs:
           case "$PRODUCT_OUT_VALUE" in
             "$WORK_DIR/out/target/product/a35x"|"out/target/product/a35x") ;;
             *)
-              echo "Unexpected PRODUCT_OUT: $PRODUCT_OUT_VALUE"
+              echo "::error::Unexpected PRODUCT_OUT: $PRODUCT_OUT_VALUE"
               exit 1
               ;;
           esac
 
-          echo "=== Runner memory before Soong ==="
-          free -h
-          swapon --show
-          grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
-          echo "=== cgroup memory limits/events ==="
-          for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
-            if [ -r "$f" ]; then
-              echo "--- $f"
-              cat "$f"
-            fi
-          done
+          dump_memory_state() {
+            echo "=== MEMORY DIAGNOSTICS $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+            free -h || true
+            swapon --show || true
+            grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+            [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+            for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max; do
+              if [ -r "$f" ]; then
+                echo "--- $f"
+                cat "$f"
+              fi
+            done
+          }
 
-          # Keep a periodic resource trace while Soong/Ninja runs. This helps
-          # distinguish OOM pressure from an external GitHub Actions cancellation.
+          dump_memory_state
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::Build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            echo "=== Disk state at termination ==="
+            df -h "$WORK_DIR" || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
           monitor_resources() {
             while kill -0 "$BUILD_PID" 2>/dev/null; do
               echo "=== RESOURCE SAMPLE $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
               free -h
               grep -E 'MemAvailable|SwapFree' /proc/meminfo || true
-              if [ -r /proc/pressure/memory ]; then
-                cat /proc/pressure/memory
-              fi
-              if [ -r /sys/fs/cgroup/memory.events ]; then
-                cat /sys/fs/cgroup/memory.events
-              fi
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              [ ! -r /sys/fs/cgroup/memory.events ] || cat /sys/fs/cgroup/memory.events
               sleep 15
             done
           }
 
+          echo "=== Starting AERA recovery build ==="
           mka -j2 adbd "$BUILD_TARGET" &
           BUILD_PID=$!
           monitor_resources &
@@ -271,12 +287,9 @@ jobs:
           wait "$MONITOR_PID" 2>/dev/null || true
           set -e
 
-          echo "=== Runner memory after build ==="
-          free -h
-          swapon --show
-          if [ -r /sys/fs/cgroup/memory.events ]; then
-            cat /sys/fs/cgroup/memory.events
-          fi
+          dump_memory_state
+          echo "=== Disk state after build ==="
+          df -h "$WORK_DIR" || true
           echo "Build exit status: $BUILD_STATUS"
           exit "$BUILD_STATUS"
 
