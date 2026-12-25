@@ -2,6 +2,9 @@
 name: AERA Recovery [A35x]
 
 on:
+  push:
+    branches:
+      - fix/aera-a35x-first-image-ci
   workflow_dispatch:
     inputs:
       MANIFEST_BRANCH:
@@ -20,7 +23,7 @@ on:
       DEVICE_TREE_BRANCH:
         description: Device tree branch
         required: true
-        default: aera-crypto-fixes
+        default: repair/aera-a35x-first-image
 
       BUILD_TARGET:
         description: Recovery image target
@@ -135,6 +138,10 @@ jobs:
 
           cd device_tree
 
+          # Resolve Git LFS objects when the device tree stores prebuilts via LFS.
+          git lfs install --local
+          git lfs pull
+
           echo "DEVICE_COMMIT=$(git rev-parse HEAD)" \
             >> "$GITHUB_ENV"
 
@@ -154,6 +161,8 @@ jobs:
           test -f AndroidProducts.mk
           test -f BoardConfig.mk
           test -f omni_a35x.mk
+          test -f mkbootimg.mk
+          grep -q 'BOARD_CUSTOM_BOOTIMG_MK' BoardConfig.mk
 
           # Preserve the original SHRP product.
           cp omni_a35x.mk twrp_a35x.mk
@@ -207,6 +216,19 @@ jobs:
           source build/envsetup.sh
 
           lunch twrp_a35x-bp2a-eng
+
+          TARGET_PRODUCT_VALUE="$(get_build_var TARGET_PRODUCT)"
+          PRODUCT_OUT_VALUE="$(get_build_var PRODUCT_OUT)"
+          echo "TARGET_PRODUCT=$TARGET_PRODUCT_VALUE"
+          echo "PRODUCT_OUT=$PRODUCT_OUT_VALUE"
+          test "$TARGET_PRODUCT_VALUE" = "twrp_a35x"
+          case "$PRODUCT_OUT_VALUE" in
+            "$WORK_DIR/out/target/product/a35x"|"out/target/product/a35x") ;;
+            *)
+              echo "Unexpected PRODUCT_OUT: $PRODUCT_OUT_VALUE"
+              exit 1
+              ;;
+          esac
 
           echo "=== Runner memory before Soong ==="
           free -h
@@ -276,11 +298,30 @@ jobs:
             -o -name "ramdisk-recovery.*" \) \
             -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
 
-          if ! find "$GITHUB_WORKSPACE/dist" \
-            -name "*.img" -print -quit | grep -q .; then
-            echo "Recovery image not found"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          if [ ! -s "$IMAGE" ]; then
+            echo "Recovery image not found or empty"
             exit 1
           fi
+
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "Recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "Recovery image exceeds the configured A35x recovery partition. Keep for analysis only; do not flash."
+            exit 1
+          fi
+
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
 
           cd "$GITHUB_WORKSPACE/dist"
 
