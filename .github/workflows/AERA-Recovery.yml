@@ -4,7 +4,7 @@ name: AERA Recovery [A35x]
 on:
   push:
     branches:
-      - fix/aera-a35x-first-image-ci
+      - fix/aera-official-build-flow
   workflow_dispatch:
     inputs:
       MANIFEST_BRANCH:
@@ -199,7 +199,7 @@ jobs:
       - name: Build AERA Recovery
         shell: bash
         run: |
-          # Android envsetup/lunch are not nounset-safe; use errexit + pipefail only.
+          # Keep the complete compiler output in the Actions log and in an artifact.
           set -eo pipefail
           cd "$WORK_DIR"
 
@@ -210,6 +210,9 @@ jobs:
           export GOGC=50
           export GOMEMLIMIT=4GiB
 
+          # Required by AERA: set the device identity before envsetup is sourced.
+          export AERA_BUILD_DEVICE=a35x
+
           ccache -M 5G
 
           echo "Java version:"
@@ -219,6 +222,7 @@ jobs:
             exit 1
           }
 
+          echo "AERA_BUILD_DEVICE=$AERA_BUILD_DEVICE"
           source build/envsetup.sh
           lunch twrp_a35x-bp2a-eng
 
@@ -235,63 +239,51 @@ jobs:
               ;;
           esac
 
-          dump_memory_state() {
-            echo "=== MEMORY DIAGNOSTICS $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-            free -h || true
-            swapon --show || true
-            grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
-            [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
-            for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max; do
-              if [ -r "$f" ]; then
-                echo "--- $f"
-                cat "$f"
+          # Keep resource diagnostics separate from the compiler log.
+          RESOURCE_LOG="$GITHUB_WORKSPACE/AERA-resource-diagnostics.log"
+          dump_resource_state() {
+            {
+              echo "=== RESOURCE DIAGNOSTICS $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              if [ -r /proc/pressure/memory ]; then
+                cat /proc/pressure/memory
               fi
-            done
+              for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max; do
+                if [ -r "$f" ]; then
+                  echo "--- $f"
+                  cat "$f"
+                fi
+              done
+              echo "=== DISK ==="
+              df -h "$WORK_DIR" || true
+            } >> "$RESOURCE_LOG" 2>&1
           }
 
-          dump_memory_state
+          dump_resource_state
 
-          on_build_signal() {
-            signal_status="$1"
-            trap - INT TERM
-            echo "::warning::Build shell received termination signal (status $signal_status)."
-            dump_memory_state || true
-            echo "=== Disk state at termination ==="
-            df -h "$WORK_DIR" || true
-            exit "$signal_status"
-          }
-          trap 'on_build_signal 130' INT
-          trap 'on_build_signal 143' TERM
+          echo "=== Starting AERA recovery build: $BUILD_TARGET ==="
+          echo "Full compiler output will be saved to $GITHUB_WORKSPACE/AERA-build.log"
 
-          monitor_resources() {
-            while kill -0 "$BUILD_PID" 2>/dev/null; do
-              echo "=== RESOURCE SAMPLE $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-              free -h
-              grep -E 'MemAvailable|SwapFree' /proc/meminfo || true
-              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
-              [ ! -r /sys/fs/cgroup/memory.events ] || cat /sys/fs/cgroup/memory.events
-              sleep 15
-            done
-          }
-
-          echo "=== Starting AERA recovery build ==="
-          mka -j2 adbd "$BUILD_TARGET" &
-          BUILD_PID=$!
-          monitor_resources &
-          MONITOR_PID=$!
-
-          set +e
-          wait "$BUILD_PID"
+          # Follow AERA's documented recoveryimage target. Keep parallelism
+          # conservative for the hosted runner; pipefail preserves mka's status.
+          mka -j2 "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/AERA-build.log"
           BUILD_STATUS=$?
-          kill "$MONITOR_PID" 2>/dev/null || true
-          wait "$MONITOR_PID" 2>/dev/null || true
-          set -e
 
-          dump_memory_state
-          echo "=== Disk state after build ==="
-          df -h "$WORK_DIR" || true
+          dump_resource_state
           echo "Build exit status: $BUILD_STATUS"
-          exit "$BUILD_STATUS"
+
+      - name: Upload AERA build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-build-logs
+          path: |
+            AERA-build.log
+            AERA-resource-diagnostics.log
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Collect recovery output
         if: success()
