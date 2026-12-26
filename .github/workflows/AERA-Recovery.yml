@@ -75,18 +75,18 @@ jobs:
         run: |
           sudo apt-get update
 
-          sudo apt-get install -y \\
-            git git-lfs curl wget aria2 \\
-            python3 python-is-python3 \\
-            bc bison build-essential \\
-            flex g++-multilib gcc-multilib \\
-            libncurses-dev libssl-dev \\
-            libxml2-utils xsltproc \\
-            zlib1g-dev liblz4-tool lz4 \\
-            zip unzip rsync ccache \\
-            lib32z1-dev lib32ncurses-dev \\
-            libelf-dev libxml2-dev \\
-            pngcrush schedtool \\
+          sudo apt-get install -y \
+            git git-lfs curl wget aria2 \
+            python3 python-is-python3 \
+            bc bison build-essential \
+            flex g++-multilib gcc-multilib \
+            libncurses-dev libssl-dev \
+            libxml2-utils xsltproc \
+            zlib1g-dev liblz4-tool lz4 \
+            zip unzip rsync ccache \
+            lib32z1-dev lib32ncurses-dev \
+            libelf-dev libxml2-dev \
+            pngcrush schedtool \
             squashfs-tools
 
       - name: Install JDK 21
@@ -239,9 +239,9 @@ jobs:
           OUT="out/target/product/a35x"
           test -d "$OUT"
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          find "$OUT" -maxdepth 2 -type f \\
-            \\( -name "recovery.img" -o -name "recovery.tar" -o -name "ramdisk-recovery.*" \\) \\
-            -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \\\;
+          find "$OUT" -maxdepth 2 -type f \
+            \( -name "recovery.img" -o -name "recovery.tar" -o -name "ramdisk-recovery.*" \) \
+            -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \\;
           IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
           if [ ! -s "$IMAGE" ]; then echo "Recovery image not found or empty"; exit 1; fi
           IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
