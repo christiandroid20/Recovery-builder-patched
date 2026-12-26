@@ -268,11 +268,14 @@ jobs:
 
           # Follow AERA's documented recoveryimage target. Keep parallelism
           # conservative for the hosted runner; pipefail preserves mka's status.
+          set +e
           mka -j2 "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/AERA-build.log"
           BUILD_STATUS=$?
+          set -e
 
           dump_resource_state
           echo "Build exit status: $BUILD_STATUS"
+          exit "$BUILD_STATUS"
 
       - name: Upload AERA build logs
         if: always()
