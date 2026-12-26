@@ -150,50 +150,40 @@ jobs:
           echo "DEVICE_COMMIT=$(git rev-parse HEAD)" \
             >> "$GITHUB_ENV"
 
-      - name: Configure A35x AERA product
+      - name: Preserve native SHRP A35x product
         shell: bash
         run: |
+          set -euo pipefail
           cd "$WORK_DIR"
 
-          TREE=device/samsung/a35x
-
+          TREE="device/samsung/a35x"
           mkdir -p device/samsung
-
           mv device_tree "$TREE"
 
           cd "$TREE"
 
+          # Keep the already-tested SHRP product definition unchanged.
           test -f AndroidProducts.mk
-          test -f BoardConfig.mk
           test -f omni_a35x.mk
+          test -f BoardConfig.mk
           test -f mkbootimg.mk
           grep -q 'BOARD_CUSTOM_BOOTIMG_MK' BoardConfig.mk
+          grep -Fq '$(LOCAL_DIR)/omni_a35x.mk' AndroidProducts.mk
+          grep -Fq 'omni_a35x-eng' AndroidProducts.mk
+          grep -Eq 'PRODUCT_NAME[[:space:]]*:?=[[:space:]]*omni_a35x' omni_a35x.mk
+          grep -Eq 'PRODUCT_DEVICE[[:space:]]*:?=[[:space:]]*a35x' omni_a35x.mk
 
-          # Preserve the original SHRP product.
-          cp omni_a35x.mk twrp_a35x.mk
-
-          # Register the AERA/TWRP Android 16 product.
-          sed -i \
-            's/omni_a35x.mk/twrp_a35x.mk/g' \
-            AndroidProducts.mk
-
-          sed -i \
-            's/omni_a35x-eng/twrp_a35x-bp2a-eng/g' \
-            AndroidProducts.mk
-
-          sed -i \
-            's/PRODUCT_NAME := omni_a35x/PRODUCT_NAME := twrp_a35x/' \
-            twrp_a35x.mk
-
-          # Verify prebuilt kernel components.
+          # Verify prebuilt kernel components without renaming the product.
           test -f prebuilt/Image
           test -f prebuilt/dtb.img
           test -f prebuilt/dtbo.img
 
-          echo "A35x product configured"
+          echo "Native SHRP product preserved:"
+          grep -E 'PRODUCT_(NAME|DEVICE|BRAND)[[:space:]]*:?=' omni_a35x.mk
+          echo "Lunch choice:"
+          grep -n 'omni_a35x-eng' AndroidProducts.mk
           echo "Kernel information:"
           strings prebuilt/Image | grep -m1 "Linux version" || true
-
           echo "Device tree commit: $DEVICE_COMMIT"
 
       - name: Build AERA Recovery
@@ -224,13 +214,13 @@ jobs:
 
           echo "AERA_BUILD_DEVICE=$AERA_BUILD_DEVICE"
           source build/envsetup.sh
-          lunch twrp_a35x-bp2a-eng
+          lunch omni_a35x-eng
 
           TARGET_PRODUCT_VALUE="$(get_build_var TARGET_PRODUCT)"
           PRODUCT_OUT_VALUE="$(get_build_var PRODUCT_OUT)"
           echo "TARGET_PRODUCT=$TARGET_PRODUCT_VALUE"
           echo "PRODUCT_OUT=$PRODUCT_OUT_VALUE"
-          test "$TARGET_PRODUCT_VALUE" = "twrp_a35x"
+          test "$TARGET_PRODUCT_VALUE" = "omni_a35x"
           case "$PRODUCT_OUT_VALUE" in
             "$WORK_DIR/out/target/product/a35x"|"out/target/product/a35x") ;;
             *)
