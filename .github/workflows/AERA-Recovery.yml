@@ -75,18 +75,18 @@ jobs:
         run: |
           sudo apt-get update
 
-          sudo apt-get install -y \
-            git git-lfs curl wget aria2 \
-            python3 python-is-python3 \
-            bc bison build-essential \
-            flex g++-multilib gcc-multilib \
-            libncurses-dev libssl-dev \
-            libxml2-utils xsltproc \
-            zlib1g-dev liblz4-tool lz4 \
-            zip unzip rsync ccache \
-            lib32z1-dev lib32ncurses-dev \
-            libelf-dev libxml2-dev \
-            pngcrush schedtool \
+          sudo apt-get install -y \\
+            git git-lfs curl wget aria2 \\
+            python3 python-is-python3 \\
+            bc bison build-essential \\
+            flex g++-multilib gcc-multilib \\
+            libncurses-dev libssl-dev \\
+            libxml2-utils xsltproc \\
+            zlib1g-dev liblz4-tool lz4 \\
+            zip unzip rsync ccache \\
+            lib32z1-dev lib32ncurses-dev \\
+            libelf-dev libxml2-dev \\
+            pngcrush schedtool \\
             squashfs-tools
 
       - name: Install JDK 21
@@ -98,111 +98,75 @@ jobs:
       - name: Install Repo
         run: |
           mkdir -p "$HOME/bin"
-
-          curl -fsSL \
-            https://storage.googleapis.com/git-repo-downloads/repo \
-            -o "$HOME/bin/repo"
-
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
           chmod +x "$HOME/bin/repo"
-
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Initialize AERA manifest
         run: |
           mkdir -p "$WORK_DIR"
           cd "$WORK_DIR"
-
           git config --global user.name "AERA Builder"
-          git config --global user.email \
-            "github-actions[bot]@users.noreply.github.com"
-
-          repo init \
-            -u https://github.com/AERA-Recovery/android_manifest.git \
-            -b "$MANIFEST_BRANCH"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          repo init -u https://github.com/AERA-Recovery/android_manifest.git -b "$MANIFEST_BRANCH"
 
       - name: Sync AERA sources
         run: |
           cd "$WORK_DIR"
-
-          repo sync \
-            -c \
-            --force-sync \
-            --no-clone-bundle \
-            --no-tags \
-            -j4
+          repo sync -c --force-sync --no-clone-bundle --no-tags -j4
 
       - name: Clone A35x device tree
         run: |
           cd "$WORK_DIR"
-
-          git clone \
-            --depth=1 \
-            -b "$DEVICE_TREE_BRANCH" \
-            "$DEVICE_TREE" \
-            device_tree
-
+          git clone --depth=1 -b "$DEVICE_TREE_BRANCH" "$DEVICE_TREE" device_tree
           cd device_tree
-
-          # Resolve Git LFS objects when the device tree stores prebuilts via LFS.
           git lfs install --local
           git lfs pull
-
-          echo "DEVICE_COMMIT=$(git rev-parse HEAD)" \
-            >> "$GITHUB_ENV"
+          echo "DEVICE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Preserve native SHRP A35x product
         shell: bash
         run: |
           set -euo pipefail
           cd "$WORK_DIR"
-
           TREE="device/samsung/a35x"
           mkdir -p device/samsung
           mv device_tree "$TREE"
-
           cd "$TREE"
 
-          # Keep the already-tested SHRP product definition unchanged.
+          # Preserve the SHRP product identity; only use Android 16 lunch syntax.
           test -f AndroidProducts.mk
           test -f omni_a35x.mk
           test -f BoardConfig.mk
           test -f mkbootimg.mk
           grep -q 'BOARD_CUSTOM_BOOTIMG_MK' BoardConfig.mk
           grep -Fq '$(LOCAL_DIR)/omni_a35x.mk' AndroidProducts.mk
-          grep -Fq 'omni_a35x-eng' AndroidProducts.mk
+          grep -Fq 'omni_a35x-bp2a-eng' AndroidProducts.mk
+          ! grep -Eq 'add_lunch_combo' vendorsetup.sh
           grep -Eq 'PRODUCT_NAME[[:space:]]*:?=[[:space:]]*omni_a35x' omni_a35x.mk
           grep -Eq 'PRODUCT_DEVICE[[:space:]]*:?=[[:space:]]*a35x' omni_a35x.mk
-
-          # Verify prebuilt kernel components without renaming the product.
           test -f prebuilt/Image
           test -f prebuilt/dtb.img
           test -f prebuilt/dtbo.img
 
           echo "Native SHRP product preserved:"
           grep -E 'PRODUCT_(NAME|DEVICE|BRAND)[[:space:]]*:?=' omni_a35x.mk
-          echo "Lunch choice:"
-          grep -n 'omni_a35x-eng' AndroidProducts.mk
-          echo "Kernel information:"
-          strings prebuilt/Image | grep -m1 "Linux version" || true
+          echo "Android 16 lunch choice:"
+          grep -n 'omni_a35x-bp2a-eng' AndroidProducts.mk
           echo "Device tree commit: $DEVICE_COMMIT"
 
       - name: Build AERA Recovery
         shell: bash
         run: |
-          # Keep the complete compiler output in the Actions log and in an artifact.
           set -eo pipefail
           cd "$WORK_DIR"
-
           export ALLOW_MISSING_DEPENDENCIES=true
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export GOMAXPROCS=2
           export GOGC=50
           export GOMEMLIMIT=4GiB
-
-          # Required by AERA: set the device identity before envsetup is sourced.
           export AERA_BUILD_DEVICE=a35x
-
           ccache -M 5G
 
           echo "Java version:"
@@ -214,7 +178,7 @@ jobs:
 
           echo "AERA_BUILD_DEVICE=$AERA_BUILD_DEVICE"
           source build/envsetup.sh
-          lunch omni_a35x-eng
+          lunch omni_a35x-bp2a-eng
 
           TARGET_PRODUCT_VALUE="$(get_build_var TARGET_PRODUCT)"
           PRODUCT_OUT_VALUE="$(get_build_var PRODUCT_OUT)"
@@ -229,7 +193,6 @@ jobs:
               ;;
           esac
 
-          # Keep resource diagnostics separate from the compiler log.
           RESOURCE_LOG="$GITHUB_WORKSPACE/AERA-resource-diagnostics.log"
           dump_resource_state() {
             {
@@ -237,14 +200,9 @@ jobs:
               free -h || true
               swapon --show || true
               grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
-              if [ -r /proc/pressure/memory ]; then
-                cat /proc/pressure/memory
-              fi
+              if [ -r /proc/pressure/memory ]; then cat /proc/pressure/memory; fi
               for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max; do
-                if [ -r "$f" ]; then
-                  echo "--- $f"
-                  cat "$f"
-                fi
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
               done
               echo "=== DISK ==="
               df -h "$WORK_DIR" || true
@@ -252,17 +210,12 @@ jobs:
           }
 
           dump_resource_state
-
           echo "=== Starting AERA recovery build: $BUILD_TARGET ==="
           echo "Full compiler output will be saved to $GITHUB_WORKSPACE/AERA-build.log"
-
-          # Follow AERA's documented recoveryimage target. Keep parallelism
-          # conservative for the hosted runner; pipefail preserves mka's status.
           set +e
           mka -j2 "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/AERA-build.log"
           BUILD_STATUS=$?
           set -e
-
           dump_resource_state
           echo "Build exit status: $BUILD_STATUS"
           exit "$BUILD_STATUS"
@@ -283,25 +236,14 @@ jobs:
         shell: bash
         run: |
           cd "$WORK_DIR"
-
           OUT="out/target/product/a35x"
-
           test -d "$OUT"
-
           mkdir -p "$GITHUB_WORKSPACE/dist"
-
-          find "$OUT" -maxdepth 2 -type f \
-            \( -name "recovery.img" \
-            -o -name "recovery.tar" \
-            -o -name "ramdisk-recovery.*" \) \
-            -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
-
+          find "$OUT" -maxdepth 2 -type f \\
+            \\( -name "recovery.img" -o -name "recovery.tar" -o -name "ramdisk-recovery.*" \\) \\
+            -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \\\;
           IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
-          if [ ! -s "$IMAGE" ]; then
-            echo "Recovery image not found or empty"
-            exit 1
-          fi
-
+          if [ ! -s "$IMAGE" ]; then echo "Recovery image not found or empty"; exit 1; fi
           IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
           RECOVERY_LIMIT=100663296
           echo "Recovery image size: $IMAGE_SIZE bytes"
@@ -310,7 +252,6 @@ jobs:
             echo "Recovery image exceeds the configured A35x recovery partition. Keep for analysis only; do not flash."
             exit 1
           fi
-
           python3 - "$IMAGE" <<'PY'
           import pathlib, sys
           image = pathlib.Path(sys.argv[1])
@@ -320,11 +261,8 @@ jobs:
               raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
           print(f"Verified Android boot image header: {image}")
           PY
-
           cd "$GITHUB_WORKSPACE/dist"
-
           sha256sum * > SHA256SUMS.txt
-
           echo "Build artifacts:"
           ls -lh
 
@@ -340,8 +278,7 @@ jobs:
       - name: Set build information
         if: success()
         run: |
-          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
-            >> "$GITHUB_ENV"
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
 
       - name: Publish GitHub Release
         if: success() && inputs.RELEASE == true
@@ -354,7 +291,6 @@ jobs:
           generate_release_notes: true
           body: |
             # AERA Recovery - Samsung Galaxy A35x
-
             - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
             - Device: Samsung Galaxy A35 5G
             - Codename: a35x
@@ -362,8 +298,6 @@ jobs:
             - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
             - Device commit: ${{ env.DEVICE_COMMIT }}
             - Build date: ${{ env.BUILD_DATE }}
-
             Kernel: device tree prebuilt/Image
             Build target: recoveryimage
-
             SHA256 checksums included.
