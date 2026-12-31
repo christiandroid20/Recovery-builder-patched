@@ -55,6 +55,7 @@ jobs:
       DEVICE_TREE_BRANCH: ${{ inputs.DEVICE_TREE_BRANCH }}
       BUILD_TARGET: ${{ inputs.BUILD_TARGET }}
       WORK_DIR: ${{ github.workspace }}/AERA
+      AERA_BUILD_DEVICE: a35x
 
     steps:
       - name: Checkout
