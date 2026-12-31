@@ -184,6 +184,12 @@ jobs:
           }
           source build/envsetup.sh
           lunch twrp_a35x-bp2a-eng
+          echo "AERA_BUILD_DEVICE=$AERA_BUILD_DEVICE"
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
           echo "=== Runner memory before build ==="
           free -h
           swapon --show
