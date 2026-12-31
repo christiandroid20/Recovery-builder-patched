@@ -149,7 +149,9 @@ jobs:
       - name: Configure build environment and verify lunch
         shell: bash
         run: |
-          set -euo pipefail
+          # Android envsetup uses variables that are not initialized until sourcing.
+          # Keep errexit/pipefail, but do not enable nounset for the Android build shell.
+          set -eo pipefail
           cd "$WORK_DIR"
           export AERA_BUILD_DEVICE=a35x
           source build/envsetup.sh
@@ -164,7 +166,8 @@ jobs:
       - name: Build AERA Recovery
         shell: bash
         run: |
-          set -euo pipefail
+          # Match the verified lunch step: Android build scripts rely on unset vars.
+          set -eo pipefail
           cd "$WORK_DIR"
           export AERA_BUILD_DEVICE=a35x
           export ALLOW_MISSING_DEPENDENCIES=true
