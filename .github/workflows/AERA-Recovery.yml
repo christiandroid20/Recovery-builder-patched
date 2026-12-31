@@ -208,55 +208,51 @@ jobs:
 
           lunch twrp_a35x-bp2a-eng
 
-          echo "=== Runner memory before Soong ==="
-          free -h
-          swapon --show
-          grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
-          echo "=== cgroup memory limits/events ==="
-          for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
-            if [ -r "$f" ]; then
-              echo "--- $f"
-              cat "$f"
-            fi
-          done
+          echo "=========================================="
+          echo " AERA / SOONG / NINJA BUILD OUTPUT"
+          echo "=========================================="
+          echo "Device: a35x"
+          echo "Product: twrp_a35x-bp2a-eng"
+          echo "Target: adbd $BUILD_TARGET"
+          echo "Parallel jobs: 2"
+          echo "Build log: $GITHUB_WORKSPACE/aera-build.log"
+          echo "=========================================="
 
-          # Keep a periodic resource trace while Soong/Ninja runs. This helps
-          # distinguish OOM pressure from an external GitHub Actions cancellation.
-          monitor_resources() {
-            while kill -0 "$BUILD_PID" 2>/dev/null; do
-              echo "=== RESOURCE SAMPLE $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-              free -h
-              grep -E 'MemAvailable|SwapFree' /proc/meminfo || true
-              if [ -r /proc/pressure/memory ]; then
-                cat /proc/pressure/memory
-              fi
-              if [ -r /sys/fs/cgroup/memory.events ]; then
-                cat /sys/fs/cgroup/memory.events
-              fi
-              sleep 15
-            done
-          }
-
-          mka -j2 adbd "$BUILD_TARGET" &
-          BUILD_PID=$!
-          monitor_resources &
-          MONITOR_PID=$!
-
+          START_TIME=$(date +%s)
           set +e
-          wait "$BUILD_PID"
-          BUILD_STATUS=$?
-          kill "$MONITOR_PID" 2>/dev/null || true
-          wait "$MONITOR_PID" 2>/dev/null || true
+
+          # Run the real AERA build in the foreground. tee mirrors the complete
+          # Soong/Ninja output to the Actions console and preserves it as an artifact.
+          mka -j2 adbd "$BUILD_TARGET" 2>&1 |
+            tee "$GITHUB_WORKSPACE/aera-build.log"
+
+          BUILD_STATUS=${PIPESTATUS[0]}
           set -e
 
-          echo "=== Runner memory after build ==="
-          free -h
-          swapon --show
-          if [ -r /sys/fs/cgroup/memory.events ]; then
-            cat /sys/fs/cgroup/memory.events
-          fi
+          END_TIME=$(date +%s)
+          BUILD_TIME=$((END_TIME - START_TIME))
+
+          echo "=========================================="
+          echo " AERA BUILD RESULT"
+          echo "=========================================="
           echo "Build exit status: $BUILD_STATUS"
-          exit "$BUILD_STATUS"
+          echo "Build time: $((BUILD_TIME / 60))m $((BUILD_TIME % 60))s"
+
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            echo "::error::AERA build failed with exit code $BUILD_STATUS"
+            exit "$BUILD_STATUS"
+          fi
+
+          echo "::notice::AERA build completed successfully."
+
+      - name: Upload complete AERA build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-build-log-${{ github.run_id }}
+          path: aera-build.log
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Collect recovery output
         if: success()
