@@ -21,7 +21,7 @@ on:
       DEVICE_TREE_BRANCH:
         description: 'Device tree branch'
         required: true
-        default: 'shrp-a35x-android15-f218c7a'
+        default: 'work/shrp-boots-ok-fpk-crypto-integration'
         type: string
 
       BUILD_TARGET:
@@ -694,6 +694,70 @@ jobs:
             -name "*.mk" \
             -print \
             | sort
+
+
+      # ================================================================
+      # INJECT VERIFIED FPK V1 KERNEL
+      # ================================================================
+
+      - name: 🧩 Inject verified FPK v1 Android 15 kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXPECTED_DEVICE_BRANCH="work/shrp-boots-ok-fpk-crypto-integration"
+          if [ "$DEVICE_TREE_BRANCH" != "$EXPECTED_DEVICE_BRANCH" ]; then
+            echo "::error::This FPK test workflow requires DEVICE_TREE_BRANCH=$EXPECTED_DEVICE_BRANCH."
+            exit 2
+          fi
+
+          DEVICE_PATH="android-recovery/$DEVICE_DIRECTORY/$DEVICE_NAME"
+          test -s "$DEVICE_PATH/prebuilt/Image"
+
+          ARTIFACT_ID="18087073902"
+          EXPECTED_SHA256="76b108ec2a0ee928051eaabfd41b0f8506de85ff4d09ecc022034f0eea16d64f"
+          mkdir -p "$RUNNER_TEMP/fpk-artifact"
+          curl --fail --location --retry 3 --retry-all-errors \
+            "https://api.github.com/repos/christiandroid20/kernel-FPK-Galaxy-a356e-a35x-/actions/artifacts/$ARTIFACT_ID/zip" \
+            --output "$RUNNER_TEMP/fpk-artifact.zip"
+          unzip -q "$RUNNER_TEMP/fpk-artifact.zip" -d "$RUNNER_TEMP/fpk-artifact"
+
+          cd "$RUNNER_TEMP/fpk-artifact"
+          test -s Image
+          test -s source.txt
+          test -s .config
+          grep -qx "android=15" source.txt
+          grep -qx "fpk=1" source.txt
+          grep -qx "ksu=0" source.txt
+          grep -qx "CONFIG_BLK_INLINE_ENCRYPTION=y" .config
+          grep -qx "CONFIG_FS_ENCRYPTION_INLINE_CRYPT=y" .config
+          grep -qx "CONFIG_DM_DEFAULT_KEY=y" .config
+          grep -qx "CONFIG_F2FS_FS=y" .config
+          grep -qx "CONFIG_EROFS_FS=y" .config
+
+          ACTUAL_SHA256="$(sha256sum Image | awk '{print $1}')"
+          test "$ACTUAL_SHA256" = "$EXPECTED_SHA256" || {
+            echo "::error::FPK kernel Image SHA-256 mismatch."
+            exit 1
+          }
+
+          cp Image "$GITHUB_WORKSPACE/$DEVICE_PATH/prebuilt/Image"
+          cat > "$GITHUB_WORKSPACE/$DEVICE_PATH/prebuilt/FPK-v1-BUILD-MANIFEST.txt" <<EOF
+FPK A35 kernel v1
+Device: Samsung Galaxy A35 5G SM-A356E (a35x)
+Base: Android 15 / U4 source
+Kernel release: 5.15.153
+Kernel artifact ID: $ARTIFACT_ID
+Source branch: fix/android15-sysroot-toolchain
+FPK: enabled
+KernelSU: disabled
+Image SHA-256: $ACTUAL_SHA256
+DTB and DTBO remain from the SHRP-boots-ok device tree pending packaged-image and board-revision validation.
+This is an experimental integration candidate, not a boot or decryption certification.
+EOF
+
+          echo "FPK_KERNEL_IMAGE_SHA256=$ACTUAL_SHA256" >> "$GITHUB_ENV"
+          echo "::notice::FPK v1 Image injected and SHA-256 verified: $ACTUAL_SHA256"
 
 
       # ================================================================
