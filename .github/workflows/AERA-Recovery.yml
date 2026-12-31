@@ -121,7 +121,7 @@ jobs:
             --force-sync \
             --no-clone-bundle \
             --no-tags \
-            -j4
+            -j2
 
       - name: Clone A35x device tree
         run: |
@@ -185,59 +185,67 @@ jobs:
       - name: Build AERA Recovery
         shell: bash
         run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
           cd "$WORK_DIR"
 
           export ALLOW_MISSING_DEPENDENCIES=true
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
-
-          export GOMAXPROCS=2
+          export GOMAXPROCS=1
           export GOGC=50
           export GOMEMLIMIT=4GiB
+          ccache -M 4G
 
-          ccache -M 5G
-
-          echo "Java version:"
-          java -version
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
           java -version 2>&1 | grep -q 'version "21' || {
-            echo "Expected JDK 21 for Android 16 AERA build"
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
             exit 1
           }
 
           source build/envsetup.sh
-
           lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
 
-          echo "=== Runner memory before Soong ==="
-          free -h
-          swapon --show
-          grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
-          echo "=== cgroup memory limits/events ==="
-          for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
-            if [ -r "$f" ]; then
-              echo "--- $f"
-              cat "$f"
-            fi
-          done
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
 
-          # Keep a periodic resource trace while Soong/Ninja runs. This helps
-          # distinguish OOM pressure from an external GitHub Actions cancellation.
+          dump_memory_state
+
           monitor_resources() {
             while kill -0 "$BUILD_PID" 2>/dev/null; do
-              echo "=== RESOURCE SAMPLE $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-              free -h
-              grep -E 'MemAvailable|SwapFree' /proc/meminfo || true
-              if [ -r /proc/pressure/memory ]; then
-                cat /proc/pressure/memory
-              fi
-              if [ -r /sys/fs/cgroup/memory.events ]; then
-                cat /sys/fs/cgroup/memory.events
-              fi
-              sleep 15
+              dump_memory_state
+              sleep 20
             done
           }
 
-          mka -j2 adbd "$BUILD_TARGET" &
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
           BUILD_PID=$!
           monitor_resources &
           MONITOR_PID=$!
@@ -245,59 +253,61 @@ jobs:
           set +e
           wait "$BUILD_PID"
           BUILD_STATUS=$?
+          set -e
           kill "$MONITOR_PID" 2>/dev/null || true
           wait "$MONITOR_PID" 2>/dev/null || true
-          set -e
 
-          echo "=== Runner memory after build ==="
-          free -h
-          swapon --show
-          if [ -r /sys/fs/cgroup/memory.events ]; then
-            cat /sys/fs/cgroup/memory.events
-          fi
-          echo "Build exit status: $BUILD_STATUS"
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
           exit "$BUILD_STATUS"
-
-      - name: Collect recovery output
+      - name: Collect and validate recovery image
         if: success()
         shell: bash
         run: |
+          set -euo pipefail
           cd "$WORK_DIR"
-
           OUT="out/target/product/a35x"
-
-          test -d "$OUT"
-
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
           mkdir -p "$GITHUB_WORKSPACE/dist"
-
-          find "$OUT" -maxdepth 2 -type f \
-            \( -name "recovery.img" \
-            -o -name "recovery.tar" \
-            -o -name "ramdisk-recovery.*" \) \
-            -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
-
-          if ! find "$GITHUB_WORKSPACE/dist" \
-            -name "*.img" -print -quit | grep -q .; then
-            echo "Recovery image not found"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
             exit 1
           fi
-
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
           cd "$GITHUB_WORKSPACE/dist"
-
-          sha256sum * > SHA256SUMS.txt
-
-          echo "Build artifacts:"
+          sha256sum recovery.img > SHA256SUMS.txt
           ls -lh
 
-      - name: Upload GitHub Actions artifact
-        if: success()
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AERA-Recovery-A35x
-          path: dist/
-          if-no-files-found: error
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
           retention-days: 30
-
       - name: Set build information
         if: success()
         run: |
