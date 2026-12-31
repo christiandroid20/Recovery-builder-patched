@@ -18,9 +18,9 @@ on:
         default: https://github.com/christiandroid20/shrp_device_samsung_a35x
 
       DEVICE_TREE_BRANCH:
-        description: Device tree branch
+        description: Native AERA A35x tree (targets Android 15 U4 / bootloader B4)
         required: true
-        default: aera-crypto-fixes
+        default: aera16-a35x-bringup
 
       BUILD_TARGET:
         description: Recovery image target
@@ -56,6 +56,7 @@ jobs:
       BUILD_TARGET: ${{ inputs.BUILD_TARGET }}
       WORK_DIR: ${{ github.workspace }}/AERA
       AERA_BUILD_DEVICE: a35x
+      DEVICE_FIRMWARE_BASE: A356EXXU4BYDC_U4_B4
 
     steps:
       - name: Checkout
@@ -86,7 +87,7 @@ jobs:
             lib32z1-dev lib32ncurses-dev \
             libelf-dev libxml2-dev \
             pngcrush schedtool \
-            squashfs-tools
+            squashfs-tools kmod
 
       - name: Install Repo
         run: |
@@ -139,49 +140,1501 @@ jobs:
           echo "DEVICE_COMMIT=$(git rev-parse HEAD)" \
             >> "$GITHUB_ENV"
 
-      - name: Configure A35x AERA product
+      - name: Validate native AERA A35x device tree
         shell: bash
         run: |
+          set -euo pipefail
           cd "$WORK_DIR"
 
           TREE=device/samsung/a35x
-
           mkdir -p device/samsung
-
           mv device_tree "$TREE"
-
           cd "$TREE"
 
-          test -f AndroidProducts.mk
-          test -f BoardConfig.mk
-          test -f omni_a35x.mk
+          # This lane is pinned to the native AERA product tree. Do not rewrite
+          # SHRP omni_* files into TWRP product names.
+          for file in AndroidProducts.mk BoardConfig.mk twrp_a35x.mk device.mk \
+                      aera_a35x.mk recovery.fstab prebuilt/Image \
+                      prebuilt/dtb.img prebuilt/dtbo.img; do
+            test -s "$file" || {
+              echo "::error::Missing native AERA device-tree file: $file"
+              exit 1
+            }
+          done
 
-          # Preserve the original SHRP product.
-          cp omni_a35x.mk twrp_a35x.mk
+          grep -Fq 'twrp_a35x.mk' AndroidProducts.mk
+          grep -Fq 'twrp_a35x-bp2a-eng' AndroidProducts.mk
+          grep -Eq '^PRODUCT_NAME := twrp_a35x
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
 
-          # Register the AERA/TWRP Android 16 product.
-          sed -i \
-            's/omni_a35x.mk/twrp_a35x.mk/g' \
-            AndroidProducts.mk
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
 
-          sed -i \
-            's/omni_a35x-eng/twrp_a35x-bp2a-eng/g' \
-            AndroidProducts.mk
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for the AERA 16.0 recovery manifest."
+            exit 1
+          }
 
-          sed -i \
-            's/PRODUCT_NAME := omni_a35x/PRODUCT_NAME := twrp_a35x/' \
-            twrp_a35x.mk
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
 
-          # Verify prebuilt kernel components.
-          test -f prebuilt/Image
-          test -f prebuilt/dtb.img
-          test -f prebuilt/dtbo.img
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
 
-          echo "A35x product configured"
-          echo "Kernel information:"
-          strings prebuilt/Image | grep -m1 "Linux version" || true
+          dump_memory_state
 
-          echo "Device tree commit: $DEVICE_COMMIT"
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          {
+            echo "AERA manifest: $MANIFEST_BRANCH"
+            echo "Device tree branch: $DEVICE_TREE_BRANCH"
+            echo "Device tree commit: $DEVICE_COMMIT"
+            echo "Phone firmware base: $DEVICE_FIRMWARE_BASE"
+            echo "Build target: $BUILD_TARGET"
+            echo "Recovery image bytes: $IMAGE_SIZE"
+          } > "$GITHUB_WORKSPACE/dist/aera-build-info.txt"
+          sha256sum recovery.img aera-build-info.txt > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+            aera-device-tree-validation.txt
+            aera-build-info.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Recovery manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Phone firmware base: A356EXXU4BYDC (Android 15 U4 / bootloader B4)
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ twrp_a35x.mk
+          grep -Eq '^PRODUCT_DEVICE := a35x
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
+
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
+            exit 1
+          }
+
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
+
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
+
+          dump_memory_state
+
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum recovery.img > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ twrp_a35x.mk
+          grep -Eq '^AERA_INCLUDE_CRYPTO := true
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
+
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
+            exit 1
+          }
+
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
+
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
+
+          dump_memory_state
+
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum recovery.img > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ BoardConfig.mk
+          grep -Eq '^AERA_INCLUDE_CRYPTO_FBE := true
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
+
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
+            exit 1
+          }
+
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
+
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
+
+          dump_memory_state
+
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum recovery.img > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ BoardConfig.mk
+          grep -Eq '^AERA_INCLUDE_FBE_METADATA_DECRYPT := true
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
+
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
+            exit 1
+          }
+
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
+
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
+
+          dump_memory_state
+
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum recovery.img > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ BoardConfig.mk
+          grep -Eq '^AERA_USE_FSCRYPT_POLICY := 2
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
+
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
+            exit 1
+          }
+
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
+
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
+
+          dump_memory_state
+
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum recovery.img > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ BoardConfig.mk
+          grep -Eq '^AERA_DEVICE_VERSION := Samsung_Galaxy_A35
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
+
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
+            exit 1
+          }
+
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
+
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
+
+          dump_memory_state
+
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum recovery.img > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ BoardConfig.mk
+          grep -Eq '^BOARD_BOOT_HEADER_VERSION := 2
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
+
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
+            exit 1
+          }
+
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
+
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
+
+          dump_memory_state
+
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum recovery.img > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ BoardConfig.mk
+          grep -Eq '^BOARD_RECOVERYIMAGE_PARTITION_SIZE := 100663296
+      - name: Build AERA Recovery
+        shell: bash
+        run: |
+          # Android envsetup/lunch are not nounset-safe; do not use set -u.
+          set -eo pipefail
+          cd "$WORK_DIR"
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export GOMAXPROCS=1
+          export GOGC=50
+          export GOMEMLIMIT=4GiB
+          ccache -M 4G
+
+          java -version 2>&1 | tee "$GITHUB_WORKSPACE/java-version.txt"
+          java -version 2>&1 | grep -q 'version "21' || {
+            echo "::error::Expected JDK 21 for Android 16 AERA build."
+            exit 1
+          }
+
+          source build/envsetup.sh
+          lunch twrp_a35x-bp2a-eng
+          echo "TARGET_PRODUCT=${TARGET_PRODUCT:-<unset>}"
+          test "${TARGET_PRODUCT:-}" = "twrp_a35x" || {
+            echo "::error::AERA lunch did not select twrp_a35x."
+            exit 1
+          }
+
+          dump_memory_state() {
+            {
+              echo "=== RESOURCE SNAPSHOT $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+              free -h || true
+              swapon --show || true
+              grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo || true
+              [ ! -r /proc/pressure/memory ] || cat /proc/pressure/memory
+              for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; do
+                if [ -r "$f" ]; then echo "--- $f"; cat "$f"; fi
+              done
+              df -h "$WORK_DIR" || true
+            } | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          }
+
+          dump_memory_state
+
+          monitor_resources() {
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              dump_memory_state
+              sleep 20
+            done
+          }
+
+          on_build_signal() {
+            signal_status="$1"
+            trap - INT TERM
+            echo "::warning::AERA build shell received termination signal (status $signal_status)."
+            dump_memory_state || true
+            exit "$signal_status"
+          }
+          trap 'on_build_signal 130' INT
+          trap 'on_build_signal 143' TERM
+
+          echo "=== Starting conservative AERA build: mka -j1 ===" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          mka -j1 adbd "$BUILD_TARGET" 2>&1 | tee "$GITHUB_WORKSPACE/aera-build.log" &
+          BUILD_PID=$!
+          monitor_resources &
+          MONITOR_PID=$!
+
+          set +e
+          wait "$BUILD_PID"
+          BUILD_STATUS=$?
+          set -e
+          kill "$MONITOR_PID" 2>/dev/null || true
+          wait "$MONITOR_PID" 2>/dev/null || true
+
+          dump_memory_state
+          echo "AERA build exit status: $BUILD_STATUS" | tee -a "$GITHUB_WORKSPACE/runner-diagnostics.txt"
+          exit "$BUILD_STATUS"
+      - name: Collect and validate recovery image
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$WORK_DIR"
+          OUT="out/target/product/a35x"
+          IMAGE="$OUT/recovery.img"
+          test -s "$IMAGE" || {
+            echo "::error::AERA did not produce a non-empty recovery.img."
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v "$IMAGE" "$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE="$GITHUB_WORKSPACE/dist/recovery.img"
+          IMAGE_SIZE="$(stat -c '%s' "$IMAGE")"
+          RECOVERY_LIMIT=100663296
+          echo "Recovery image size: $IMAGE_SIZE bytes"
+          echo "A35x recovery partition limit: $RECOVERY_LIMIT bytes"
+          if [ "$IMAGE_SIZE" -gt "$RECOVERY_LIMIT" ]; then
+            echo "::error::Recovery image exceeds the configured A35x recovery partition. It is for analysis only; do not flash."
+            exit 1
+          fi
+          python3 - "$IMAGE" <<'PY'
+          import pathlib, sys
+          image = pathlib.Path(sys.argv[1])
+          with image.open("rb") as stream:
+              magic = stream.read(8)
+          if magic != b"ANDROID!":
+              raise SystemExit(f"Invalid Android boot image magic: {magic!r}")
+          print(f"Verified Android boot image header: {image}")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum recovery.img > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload AERA outputs and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AERA-A35x-run-${{ github.run_number }}
+          path: |
+            dist/
+            aera-build.log
+            runner-diagnostics.txt
+            java-version.txt
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Set build information
+        if: success()
+        run: |
+          echo "BUILD_DATE=$(date -u +%Y%m%d-%H%M)" \
+            >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: success() && inputs.RELEASE == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: AERA-A35x-${{ github.run_number }}
+          name: AERA Recovery A35x - ${{ github.run_number }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            # AERA Recovery - Samsung Galaxy A35x
+
+            - Android manifest: ${{ inputs.MANIFEST_BRANCH }}
+            - Device: Samsung Galaxy A35 5G
+            - Codename: a35x
+            - Device tree: ${{ inputs.DEVICE_TREE }}
+            - Device branch: ${{ inputs.DEVICE_TREE_BRANCH }}
+            - Device commit: ${{ env.DEVICE_COMMIT }}
+            - Build date: ${{ env.BUILD_DATE }}
+
+            Kernel: device tree prebuilt/Image
+            Build target: recoveryimage
+
+            SHA256 checksums included.
+ BoardConfig.mk
+
+          # Prevent recovery kernel / module vermagic mismatches.
+          KERNEL_RELEASE="$(python3 - prebuilt/Image <<'PY'
+          import pathlib, re, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          match = re.search(rb"Linux version ([^ ]+)", data)
+          if not match:
+              raise SystemExit("Could not identify Linux release in prebuilt/Image")
+          print(match.group(1).decode("ascii"))
+          PY
+          )"
+          MODULE_COUNT="$(find recovery/root/lib/modules -type f -name '*.ko' | wc -l)"
+          test "$MODULE_COUNT" -gt 0 || {
+            echo "::error::No recovery kernel modules were found."
+            exit 1
+          }
+          while IFS= read -r module; do
+            VERMAGIC="$(modinfo -F vermagic "$module")"
+            MODULE_RELEASE="${VERMAGIC%% *}"
+            [[ -n "$MODULE_RELEASE" && "$MODULE_RELEASE" == "$KERNEL_RELEASE" ]] || {
+              echo "::error::Kernel/module vermagic mismatch: $module"
+              echo "Image: $KERNEL_RELEASE"
+              echo "Module: $VERMAGIC"
+              exit 1
+            }
+          done < <(find recovery/root/lib/modules -type f -name '*.ko' | sort)
+
+          {
+            echo "AERA manifest: $MANIFEST_BRANCH"
+            echo "Device tree branch: $DEVICE_TREE_BRANCH"
+            echo "Device tree commit: $DEVICE_COMMIT"
+            echo "Phone firmware base: $DEVICE_FIRMWARE_BASE"
+            echo "Kernel release: $KERNEL_RELEASE"
+            echo "Matching recovery modules: $MODULE_COUNT"
+            echo "Image bytes: $(stat -c '%s' prebuilt/Image)"
+            echo "DTB bytes: $(stat -c '%s' prebuilt/dtb.img)"
+            echo "DTBO bytes: $(stat -c '%s' prebuilt/dtbo.img)"
+          } | tee "$GITHUB_WORKSPACE/aera-device-tree-validation.txt"
 
       - name: Build AERA Recovery
         shell: bash
