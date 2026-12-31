@@ -1395,6 +1395,9 @@ EOF
             Device Tree Commit:
             ${{ env.COMMIT_ID }}
 
+            FPK Kernel Image SHA-256:
+            ${{ env.FPK_KERNEL_IMAGE_SHA256 }}
+
             Recovery Core:
             ${{ env.RECOVERY_CORE }}
 
